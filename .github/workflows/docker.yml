@@ -89,11 +89,10 @@ jobs:
                 outbounds: [{
                   protocol: "vless",
                   settings: {
-                    vnext: [{
-                      address: "me-srv",
-                      port: 2054,
-                      users: [{ id: $uuid, encryption: "none" }]
-                    }]
+                    address: "me-srv",
+                    port: 2054,
+                    id: $uuid,
+                    encryption: "none"
                   },
                   streamSettings: {
                     network: "ws",
