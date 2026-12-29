@@ -1,0 +1,216 @@
+name: Build, Test, and Publish
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - Dockerfile
+      - entrypoint.sh
+      - .github/workflows/docker.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-test-push:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      IMAGE: ghcr.io/vahidrasouli/meridian-edge
+      VERSION: 1.0.${{ github.run_number }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Compute short SHA
+        run: echo "SHORT_SHA=${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build image once (--load)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          push: false
+          tags: ${{ env.IMAGE }}:${{ env.VERSION }}
+          build-args: |
+            VERSION=${{ env.VERSION }}
+            GIT_SHA=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke tests
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          NET="meridian-smoke"
+          IMG="${IMAGE}:${VERSION}"
+          TEST_UUID="11111111-2222-3333-4444-555555555555"
+          WORKDIR="$(mktemp -d)"
+
+          cleanup() {
+            docker rm -f me-srv me-cli >/dev/null 2>&1 || true
+            docker network rm "$NET" >/dev/null 2>&1 || true
+            rm -rf "$WORKDIR"
+          }
+          trap cleanup EXIT
+
+          echo "=== Image size ==="
+          docker image inspect "$IMG" --format 'size_bytes={{.Size}}'
+          docker images "$IMG" --format 'table {{.Repository}}:{{.Tag}}\t{{.Size}}\t{{.ID}}'
+
+          docker network create "$NET" >/dev/null
+
+          write_client_cfg() {
+            local out="$1" path="$2" host="$3"
+            jq -n \
+              --arg uuid "$TEST_UUID" \
+              --arg path "$path" \
+              --arg host "$host" \
+              '{
+                log: { loglevel: "warning" },
+                inbounds: [{
+                  listen: "0.0.0.0",
+                  port: 10808,
+                  protocol: "socks",
+                  settings: { udp: false }
+                }],
+                outbounds: [{
+                  protocol: "vless",
+                  settings: {
+                    vnext: [{
+                      address: "me-srv",
+                      port: 2054,
+                      users: [{ id: $uuid, encryption: "none" }]
+                    }]
+                  },
+                  streamSettings: {
+                    network: "ws",
+                    security: "none",
+                    wsSettings: (
+                      if $host != "" then
+                        { path: $path, host: $host }
+                      else
+                        { path: $path }
+                      end
+                    )
+                  }
+                }]
+              }' > "$out"
+          }
+
+          wait_port() {
+            for _ in $(seq 1 20); do
+              if docker exec me-srv nc -z 127.0.0.1 2054 >/dev/null 2>&1; then
+                return 0
+              fi
+              sleep 0.5
+            done
+            echo "Server did not open port 2054 in time" >&2
+            docker logs me-srv >&2 || true
+            return 1
+          }
+
+          run_pair_test() {
+            local label="$1" srv_path="$2" srv_host="$3" cli_path="$4" cli_host="$5" expect_ok="$6"
+            echo "=== Test: ${label} ==="
+            docker rm -f me-srv me-cli >/dev/null 2>&1 || true
+
+            local srv_env=(-e "UUID=${TEST_UUID}" -e "WS_PATH=${srv_path}")
+            if [ -n "$srv_host" ]; then
+              srv_env+=(-e "WS_HOST=${srv_host}")
+            fi
+
+            docker run -d --name me-srv \
+              --network "$NET" \
+              --cpus=0.1 --memory=200m \
+              --read-only --tmpfs /tmp:rw,noexec,nosuid,size=16m \
+              "${srv_env[@]}" \
+              "$IMG" >/dev/null
+
+            wait_port
+
+            local cfg="${WORKDIR}/client.json"
+            write_client_cfg "$cfg" "$cli_path" "$cli_host"
+            chmod 0644 "$cfg"
+
+            docker run -d --name me-cli \
+              --network "$NET" \
+              -p 127.0.0.1:10808:10808 \
+              --read-only --tmpfs /tmp:rw,noexec,nosuid,size=16m \
+              -v "${cfg}:/tmp/client.json:ro" \
+              --entrypoint xray \
+              "$IMG" run -config /tmp/client.json >/dev/null
+
+            sleep 1
+
+            local ok=0
+            if curl -fsS --max-time 15 --socks5-hostname 127.0.0.1:10808 https://www.cloudflare.com/cdn-cgi/trace | grep -q 'ip='; then
+              ok=1
+            fi
+
+            if [ "$expect_ok" = "true" ]; then
+              if [ "$ok" -ne 1 ]; then
+                echo "FAIL: ${label} expected success" >&2
+                docker logs me-srv >&2 || true
+                docker logs me-cli >&2 || true
+                exit 1
+              fi
+              echo "PASS: ${label}"
+              echo "--- Server memory (docker stats) ---"
+              docker stats --no-stream --format 'name={{.Name}} cpu={{.CPUPerc}} mem={{.MemUsage}} mem_pct={{.MemPerc}}' me-srv
+            else
+              if [ "$ok" -ne 0 ]; then
+                echo "FAIL: ${label} expected failure but succeeded" >&2
+                exit 1
+              fi
+              echo "PASS: ${label} (rejected as expected)"
+            fi
+          }
+
+          # (a) WS_PATH=/test with WS_HOST set
+          run_pair_test "(a) WS_PATH=/test + WS_HOST set" "/test" "edge.example.test" "/test" "edge.example.test" "true"
+
+          # (b) Exact production shape: WS_PATH=/, WS_HOST unset, client sends subdomain host
+          run_pair_test "(b) WS_PATH=/ + WS_HOST unset (production shape)" "/" "" "/" "app.example.test" "true"
+
+          # (c) Wrong WS path must fail
+          run_pair_test "(c) wrong WS path must fail" "/" "" "/wrong" "app.example.test" "false"
+
+          # (d) Missing UUID must fail
+          echo "=== Test: (d) missing UUID must fail ==="
+          if docker run --rm --cpus=0.1 --memory=200m --read-only --tmpfs /tmp:rw,noexec,nosuid,size=16m "$IMG" >/tmp/missing-uuid.log 2>&1; then
+            echo "FAIL: missing UUID exited 0" >&2
+            cat /tmp/missing-uuid.log >&2 || true
+            exit 1
+          fi
+          echo "PASS: (d) missing UUID rejected"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Retag and push same digest
+        run: |
+          set -eu
+          docker tag "${IMAGE}:${VERSION}" "${IMAGE}:sha-${SHORT_SHA}"
+          docker tag "${IMAGE}:${VERSION}" "${IMAGE}:latest"
+          docker push "${IMAGE}:${VERSION}"
+          docker push "${IMAGE}:sha-${SHORT_SHA}"
+          docker push "${IMAGE}:latest"
+          echo "=== Published digest ==="
+          docker image inspect "${IMAGE}:${VERSION}" --format '{{join .RepoDigests "\n"}}'

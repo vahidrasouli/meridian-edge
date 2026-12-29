@@ -1,0 +1,13 @@
+.agent_checkpoint.md
+.env
+.env.*
+*.log
+*.pem
+*.key
+*.secret
+*.tmp
+*.swp
+config.json
+xray-config*.json
+.DS_Store
+Thumbs.db
